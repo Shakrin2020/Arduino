@@ -312,7 +312,7 @@ void motionLoop() {
   static uint32_t last = 0;
   if (millis() - last > 2000) {
     last = millis();
-    Serial.printf("[IMU] connectedClients=%d\n", wsIMU.connectedClients());
+    //Serial.printf("[IMU] connectedClients=%d\n", wsIMU.connectedClients());
   }
 
 
@@ -391,7 +391,7 @@ void motionLoop() {
     float amag_raw = sqrtf(ax_raw*ax_raw + ay_raw*ay_raw + az_raw*az_raw);
     float amag_lpf = sqrtf(accLPF.x*accLPF.x + accLPF.y*accLPF.y + accLPF.z*accLPF.z);
 
-    Serial.printf("[AMAG] raw=%.3f  lpf=%.3f\n", amag_raw, amag_lpf);
+    //Serial.printf("[AMAG] raw=%.3f  lpf=%.3f\n", amag_raw, amag_lpf);
 }
     if (nowMs - lastSendMs >= 10) {  // 10ms = 100Hz
       lastSendMs = nowMs;
@@ -522,9 +522,9 @@ void motionLoop() {
   constexpr uint32_t CONT_STATE_PUSH_INTERVAL_MS = 1000;  // push state once per second while busy
 
   // Verify heuristics
-  constexpr uint32_t VERIFY_ARM_DELAY_MS = 600;        // wait ~0.6s before treating deviations as "touch"
-  constexpr uint32_t WRONG_DECISION_WINDOW_MS = 1000;  // after touch, give ~1s to find a positive match
-  constexpr int NONSUCCESS_STREAK_N = 5;               // ~5*50ms cycles with no success => call it wrong
+  constexpr uint32_t VERIFY_ARM_DELAY_MS = 800;        // wait ~0.6s before treating deviations as "touch"
+  constexpr uint32_t WRONG_DECISION_WINDOW_MS = 1500;  // after touch, give ~1s to find a positive match
+  constexpr int NONSUCCESS_STREAK_N = 10;               // ~5*50ms cycles with no success => call it wrong
 
   // ---------- Preferences ----------
   Preferences preferences;
@@ -623,7 +623,7 @@ void motionLoop() {
     screenLog(msg, color);
   }
   inline String sLabel(uint8_t idx) {
-    return String("S") + (idx + 1);
+    return String("Sample") + (idx + 1);
   }
   inline void showCountdown(const String& prefix, uint32_t msLeft, uint16_t color = YELLOW) {
     uint32_t sec = (msLeft + 999) / 1000;
@@ -638,7 +638,7 @@ void motionLoop() {
       delay(5);
     }
 
-    String line = "Start " + sLabel(nextIdx) + ": press A and lift your finger";
+    String line = "Start " + sLabel(nextIdx) + ": Press OK and lift your finger";
     statusBar(line, YELLOW);
     ws.broadcastTXT(line);
 
@@ -745,6 +745,7 @@ void motionLoop() {
       // Your library's single-sample capture/store:
       if (finger.addFinger(userId, 1, sampleIdx)) {
         String saved = sLabel(sampleIdx) + " saved";
+        Serial.printf("[ENROLL] userID=%d sample=%d saved\n", userId, sampleIdx);
         logBoth(saved, GREEN);
         statusBar(saved, GREEN);
         ws.broadcastTXT(saved);
@@ -762,7 +763,7 @@ void motionLoop() {
     screenLog("Add fingerprint", GREEN);
     screenLog(String("User ID: ") + id, GREEN);
 
-    ws.broadcastTXT("Start S1: press A and lift finger");
+    //ws.broadcastTXT("Start S1: press OK and lift finger");
     waitBtnA_StartNext(0);
 
     for (uint8_t i = 0; i < SAMPLES_TOTAL; ++i) {
@@ -821,6 +822,21 @@ void motionLoop() {
     ws.sendTXT(num, txt);
   }
 
+  void addUserToList(const String& name) {
+  String list = preferences.getString("user_list", "");
+
+  // prevent duplicates
+  String token = "," + name + ",";
+  String wrapped = "," + list + ",";
+
+  if (wrapped.indexOf(token) == -1) {
+    if (list.length() == 0) list = name;
+    else list += "," + name;
+
+    preferences.putString("user_list", list);
+  }
+}
+
   // ---------- Ops ----------
   void handleRegisterRequest(const String& nameRaw) {
     String name = nameRaw;
@@ -862,6 +878,7 @@ void motionLoop() {
       bool ok = add_user_process((uint8_t)userID);
       if (ok) {
         preferences.putInt(("user_" + snapName + "_id").c_str(), userID);
+        addUserToList(snapName);
         preferences.putInt("next_user_id", userID + 1);
         logBoth("user mapping saved: " + snapName + " -> " + String(userID), GREEN);
       } else {
@@ -879,16 +896,39 @@ void motionLoop() {
   }
 
   void handleVerifyRequest(const String& name) {
+
+  //reset continuous verify when starting manual login
+  contEnabled = false;
+  contUser = "";
+  contLastKickMs = 0;
+
+  //reset operation state
+  btnATriggered = false;
+  lastResult = LastResult{};
+  lastPushedTs = 0;
+
     if (!sensorReady) {
       logBoth("sensor not ready", RED);
       statusBar("sensor not ready", RED);
       return;
     }
-    if (enrollInProgress || verifyInProgress) {
-      logBoth("busy", YELLOW);
-      statusBar("busy", YELLOW);
+    if (enrollInProgress) {
+      logBoth("busy enrolling", YELLOW);
+      statusBar("busy enrolling", YELLOW);
       return;
     }
+
+    if (verifyInProgress) {
+      logBoth("reset old verify", YELLOW);
+
+      verifyInProgress = false;
+      currentBusy = false;
+      currentOp = OP_IDLE;
+      currentUserName = "";
+      opDeadlineMs = 0;
+
+      delay(100);
+}
 
     drawHeader2(String("Hi, ") + name + ".", YELLOW);
 
@@ -955,6 +995,8 @@ void motionLoop() {
         // --- success path ---
         if (res == ACK_SUCCESS) {
           int id = finger.getFingerID();
+          Serial.printf("[VERIFY] ACK_SUCCESS, sensor returned ID=%d, expected=%d\n", id, storedID);
+
           if (id == storedID) {
             ok = true;
             break;
@@ -978,22 +1020,23 @@ void motionLoop() {
         }
 
         if (touchDetected) {
-          if (res == ACK_SUCCESS) {
-            int id2 = finger.getFingerID();
-            if (id2 == storedID) {
-              ok = true;
-              break;
-            }
-            if (id2 > 0 && id2 != storedID) {
-              wrong = true;
-              statusBar("wrong finger", RED);
-              logBoth("verify: WRONG FINGER", RED);
-              break;
-            }
-          }
-          // If we've been touching but never got a positive match for a while, call it wrong
-          nonSuccessStreak++;
-          if ((millis() - touchStart >= WRONG_DECISION_WINDOW_MS) && (nonSuccessStreak >= NONSUCCESS_STREAK_N)) {
+        //   if (res == ACK_SUCCESS) {
+        //     int id2 = finger.getFingerID();
+        //     if (id2 == storedID) {
+        //       ok = true;
+        //       break;
+        //     }
+        //     if (id2 > 0 && id2 != storedID) {
+        //       wrong = true;
+        //       statusBar("wrong finger", RED);
+        //       logBoth("verify: WRONG FINGER", RED);
+        //       break;
+        //     }
+        //   }
+        //   // If we've been touching but never got a positive match for a while, call it wrong
+           nonSuccessStreak++;
+
+           if ((millis() - touchStart >= WRONG_DECISION_WINDOW_MS) && (nonSuccessStreak >= NONSUCCESS_STREAK_N)) {
             wrong = true;
             statusBar("wrong finger", RED);
             logBoth("verify: WRONG FINGER (no positive match after touch)", RED);
@@ -1005,23 +1048,38 @@ void motionLoop() {
       }
 
       if (ok) {
-        logBoth("verify ok", GREEN);
-        statusBar("verify ok", GREEN);
-        ws.broadcastTXT("verified");  // <-- notify Unity
-        lastResult = { true, "verify", currentUserName, storedID, true, "verify ok", millis() };
-      } else if (wrong) {
-        ws.broadcastTXT("wrong finger");
-        lastResult = { true, "verify", currentUserName, storedID, false, "wrong finger", millis() };
-      } else {
-        logBoth("verify failed (timeout)", RED);
-        statusBar("verify failed", RED);
-        ws.broadcastTXT("verify timeout");
-        lastResult = { true, "verify", currentUserName, storedID, false, "timeout", millis() };
-      }
+  logBoth("verify ok", GREEN);
+  statusBar("verify ok", GREEN);
+  ws.broadcastTXT("verified");
+  lastResult = { true, "verify", currentUserName, storedID, true, "verify ok", millis() };
+}
+else if (wrong) {
+  statusBar("wrong finger", RED);
+  ws.broadcastTXT("wrong finger");
+  lastResult = { true, "verify", currentUserName, storedID, false, "wrong finger", millis() };
+}
+else if (touchDetected) {
+  logBoth("verify: WRONG FINGER (no enrolled match)", RED);
+  statusBar("wrong finger", RED);
+  ws.broadcastTXT("wrong finger");
+  lastResult = { true, "verify", currentUserName, storedID, false, "wrong finger", millis() };
+}
+else {
+  logBoth("verify failed (timeout)", RED);
+  statusBar("verify failed", RED);
+  ws.broadcastTXT("verify timeout");
+  lastResult = { true, "verify", currentUserName, storedID, false, "timeout", millis() };
+}
 
       verifyInProgress = false;
       currentBusy = false;
       currentOp = OP_IDLE;
+
+      currentUserName = "";
+      opDeadlineMs = 0;
+      btnATriggered = false;
+      touchDetected = false;
+      nonSuccessStreak = 0;
 
       vTaskDelete(NULL);
     },
@@ -1055,6 +1113,37 @@ void motionLoop() {
     wsBroadcastState();
   }
 
+String makeUsersJson() {
+  String list = preferences.getString("user_list", "");
+  String json = "{\"type\":\"USERS\",\"users\":[";
+  bool first = true;
+
+  int start = 0;
+  while (start < list.length()) {
+    int comma = list.indexOf(',', start);
+    if (comma == -1) comma = list.length();
+
+    String name = list.substring(start, comma);
+    name.trim();
+
+    if (name.length() > 0) {
+      int id = preferences.getInt(("user_" + name + "_id").c_str(), -1);
+
+      // only include valid users that still exist
+      if (id != -1) {
+        if (!first) json += ",";
+        json += "{\"name\":\"" + name + "\",\"id\":" + String(id) + "}";
+        first = false;
+      }
+    }
+
+    start = comma + 1;
+  }
+
+  json += "]}";
+  return json;
+}
+
   // ---------- WebSocket handlers ----------
   void onWsEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
     switch (type) {
@@ -1083,6 +1172,12 @@ void motionLoop() {
           }
           if (msg.equalsIgnoreCase("state")) {
             String payload = makeStateJson();
+            ws.sendTXT(num, payload);
+            return;
+          }
+
+          if (msg.equalsIgnoreCase("list")) {
+            String payload = makeUsersJson();
             ws.sendTXT(num, payload);
             return;
           }
@@ -1219,18 +1314,28 @@ void motionLoop() {
 
       if (!btnClearTriggered && millis() - btnHoldStart > 5000) {
         btnClearTriggered = true;
-        finger.delAllFinger();
-        preferences.clear();
-        preferences.putInt("next_user_id", 1);
-        logBoth("All fingerprints & users cleared.", YELLOW);
-        screenClearLog();
-        statusBar("data cleared", YELLOW);
-        wsBroadcastState();
-      }
-    } else {
-      btnHoldStart = 0;
-      btnClearTriggered = false;
+
+        bool ok = finger.delAllFinger();
+        Serial.printf("[CLEAR] delAllFinger returned: %s\n", ok ? "true" : "false");
+
+        if (ok) {
+          preferences.clear();
+          preferences.putInt("next_user_id", 1);
+
+          logBoth("All fingerprints & users cleared.", YELLOW);
+          screenClearLog();
+          statusBar("data cleared", YELLOW);
+    }   else {
+          logBoth("WARNING: sensor clear failed", RED);
+          statusBar("sensor clear failed", RED);
     }
+
+      wsBroadcastState();
+  }
+}   else {
+     btnHoldStart = 0;
+     btnClearTriggered = false;
+}
     // Continuous mode: trigger verifies at a safe cadence when idle
     if (contEnabled && sensorReady && !currentBusy && !enrollInProgress && !verifyInProgress) {
       if (millis() - contLastKickMs >= CONT_MIN_GAP_MS && contUser.length() > 0) {
